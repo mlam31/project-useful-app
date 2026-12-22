@@ -52,6 +52,42 @@ fn fmt_price(x: f64) -> String {
     }
 }
 
+/// Reconstruct a compact amount string from a saved entry so the single
+/// "Amount / Size" input can prefill when editing: "500 g", "6 x 250 g", "1.5 l".
+fn entry_to_amount_str(entry: &PriceEntry) -> String {
+    let q = entry.quantity.trim();
+    if entry.qty_unit == "pc" {
+        let w = entry.unit_weight.trim();
+        if w.is_empty() {
+            q.to_string()
+        } else {
+            format!("{} x {}{}", q, w, entry.weight_unit.trim())
+        }
+    } else {
+        format!("{} {}", q, entry.qty_unit.trim())
+    }
+}
+
+/// Short human summary of a free-text amount, e.g. "500 g" or "6 items × 250 g".
+fn amount_summary(amount_str: &str) -> String {
+    let (q, qu, uw, wu) = domain::parse_off_quantity(amount_str);
+    if qu == "pc" {
+        let q_num = domain::parse_number(&q).unwrap_or(1.0);
+        let q_txt = if (q_num - 1.0).abs() < 1e-9 {
+            "1 item".to_string()
+        } else {
+            format!("{} items", q.trim())
+        };
+        if uw.trim().is_empty() {
+            q_txt
+        } else {
+            format!("{} × {}{}", q_txt, uw.trim(), wu.trim())
+        }
+    } else {
+        format!("{}{}", q.trim(), qu.trim())
+    }
+}
+
 fn percent_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -228,6 +264,12 @@ fn tr(lang: &str, key: &str) -> &'static str {
         (_, "price_for_quantity") => "Price for this quantity",
         ("fr", "quantity_how_much") => "Quantité",
         (_, "quantity_how_much") => "Quantity",
+        ("fr", "amount") => "Quantité / Format",
+        (_, "amount") => "Amount / Size",
+        ("fr", "amount_hint") => "ex. 500 g, 1,5 L, 6 x 250 g, ou 1",
+        (_, "amount_hint") => "e.g. 500 g, 1.5 L, 6 x 250 g, or 1",
+        ("fr", "similar_product") => "Produit similaire (nom/marque différent, optionnel)",
+        (_, "similar_product") => "Similar product (different name/brand, optional)",
         ("fr", "unit") => "Unité",
         (_, "unit") => "Unit",
         ("fr", "items_pieces") => "Articles",
@@ -848,68 +890,18 @@ fn StoreView(
         list
     });
 
-    // Tick entries in this store to compare or delete them.
-    let selected_entries: RwSignal<Vec<u64>> = RwSignal::new(Vec::new());
-    let toggle_entry = move |eid: u64| {
-        selected_entries.update(|v| {
-            if let Some(i) = v.iter().position(|&x| x == eid) {
-                v.remove(i);
-            } else {
-                v.push(eid);
-            }
-        });
-    };
-    let compare_selected = move |_| {
-        let sel = selected_entries.get_untracked();
-        let mut ids: Vec<u64> = entries
-            .get_untracked()
-            .iter()
-            .filter(|e| sel.contains(&e.id))
-            .map(|e| e.product_id)
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        if !ids.is_empty() {
-            selected_entries.set(Vec::new());
-            nav.set(Nav::Compare(ids));
-        }
-    };
-    let delete_selected = move |_| {
-        let sel = selected_entries.get_untracked();
-        if sel.is_empty() {
-            return;
-        }
-        for eid in &sel {
-            let mut removed_pid: Option<u64> = None;
-            entries.update(|v| {
-                if let Some(pos) = v.iter().position(|e| e.id == *eid) {
-                    removed_pid = Some(v[pos].product_id);
-                    v.remove(pos);
-                }
-            });
-            if let Some(pid) = removed_pid {
-                let still_used = entries.get_untracked().iter().any(|e| e.product_id == pid);
-                if !still_used {
-                    products.update(|v| v.retain(|p| p.id != pid));
-                }
-            }
-        }
-        selected_entries.set(Vec::new());
-    };
-
     // ---- add/edit price form (collapsed by default)
     let form_open = RwSignal::new(false);
     let editing_id: RwSignal<Option<u64>> = RwSignal::new(None);
     let menu_entry: RwSignal<Option<u64>> = RwSignal::new(None);
     let copy_entry_id: RwSignal<Option<u64>> = RwSignal::new(None);
+    let copy_similar_name = RwSignal::new(String::new());
     let new_product = RwSignal::new(String::new());
     let new_cat = RwSignal::new("other".to_string());
     let cat_touched = RwSignal::new(false);
     let new_price = RwSignal::new(String::new());
-    let new_qty = RwSignal::new("1".to_string());
-    let new_qtyunit = RwSignal::new("pc".to_string());
-    let new_weight = RwSignal::new(String::new());
-    let new_wunit = RwSignal::new("g".to_string());
+    // Single free-text amount: "500 g", "1.5 L", "6 x 250 g" or just a number.
+    let new_amount = RwSignal::new(String::new());
     let new_cur = RwSignal::new(settings.get_untracked().main_currency.clone());
     let new_promo = RwSignal::new(false);
     let new_deal = RwSignal::new(String::new());
@@ -940,17 +932,25 @@ fn StoreView(
         }
     };
 
+    // Live price-per-quantity preview from the single amount field,
+    // e.g. "500 g" → per-kg, "6 x 250 g" → per-piece + per-kg.
+    let amount_quote = Memo::new(move |_| {
+        let (q, qi, uw, wu) = domain::parse_off_quantity(&new_amount.get());
+        let mut e = PriceEntry::new(0, 0, 0);
+        e.price = new_price.get();
+        e.quantity = q;
+        e.qty_unit = qi;
+        e.unit_weight = uw;
+        e.weight_unit = wu;
+        domain::entry_quote(&e)
+    });
+
     let reset_form = move || {
         new_product.set(String::new());
         new_cat.set("other".to_string());
         cat_touched.set(false);
         new_price.set(String::new());
-        if new_qtyunit.get_untracked() == "pc" {
-            new_qty.set("1".to_string());
-        } else {
-            new_qty.set(String::new());
-        }
-        new_weight.set(String::new());
+        new_amount.set(String::new());
         new_promo.set(false);
         new_deal.set(String::new());
         editing_id.set(None);
@@ -987,12 +987,7 @@ fn StoreView(
                 id
             });
 
-        let qty_val = new_qty.get_untracked();
-        let qty_val = if qty_val.trim().is_empty() {
-            "1".to_string()
-        } else {
-            qty_val
-        };
+        let (qty_val, qunit_val, uw_val, wu_val) = domain::parse_off_quantity(&new_amount.get_untracked());
         let cur_val = if new_cur.get_untracked().is_empty() {
             settings.get_untracked().main_currency.clone()
         } else {
@@ -1005,9 +1000,9 @@ fn StoreView(
                     e.product_id = pid;
                     e.price = new_price.get_untracked();
                     e.quantity = qty_val.clone();
-                    e.qty_unit = new_qtyunit.get_untracked();
-                    e.unit_weight = new_weight.get_untracked();
-                    e.weight_unit = new_wunit.get_untracked();
+                    e.qty_unit = qunit_val.clone();
+                    e.unit_weight = uw_val.clone();
+                    e.weight_unit = wu_val.clone();
                     e.currency = cur_val.clone();
                     e.promo = new_promo.get_untracked();
                     e.promo_deal = new_deal.get_untracked();
@@ -1019,9 +1014,9 @@ fn StoreView(
             let mut entry = PriceEntry::new(eid, store_id, pid);
             entry.price = new_price.get_untracked();
             entry.quantity = qty_val;
-            entry.qty_unit = new_qtyunit.get_untracked();
-            entry.unit_weight = new_weight.get_untracked();
-            entry.weight_unit = new_wunit.get_untracked();
+            entry.qty_unit = qunit_val;
+            entry.unit_weight = uw_val;
+            entry.weight_unit = wu_val;
             entry.currency = cur_val;
             entry.promo = new_promo.get_untracked();
             entry.promo_deal = new_deal.get_untracked();
@@ -1030,6 +1025,27 @@ fn StoreView(
         }
 
         reset_form();
+    };
+
+    // Delete one entry (and the product it belongs to when it becomes orphaned).
+    let delete_entry = move |eid: u64| {
+        haptic();
+        let mut removed_pid: Option<u64> = None;
+        entries.update(|v| {
+            if let Some(pos) = v.iter().position(|e| e.id == eid) {
+                removed_pid = Some(v[pos].product_id);
+                v.remove(pos);
+            }
+        });
+        if let Some(pid) = removed_pid {
+            let still_used = entries.get_untracked().iter().any(|e| e.product_id == pid);
+            if !still_used {
+                products.update(|v| v.retain(|p| p.id != pid));
+            }
+        }
+        menu_entry.set(None);
+        copy_entry_id.set(None);
+        copy_similar_name.set(String::new());
     };
 
     // ---- store header
@@ -1157,72 +1173,28 @@ fn StoreView(
                         </label>
                     </div>
 
-                    <div class="grid2">
-                        <label class="field">
-                            <span class="lbl">{move || tr(&settings.get().language, "quantity_how_much").to_string()}</span>
-                            <div class="stepper">
-                                <button class="step-btn" type="button" on:click=move |_| {
-                                    let v = domain::parse_number(&new_qty.get_untracked()).unwrap_or(1.0);
-                                    let nv = if v <= 1.0 { 1.0 } else { (v - 1.0).round() };
-                                    new_qty.set(if (nv - nv.round()).abs() < 1e-9 { format!("{}", nv as i64) } else { fmt_price(nv) });
-                                }>"−"</button>
-                                <input
-                                    inputmode="decimal"
-                                    placeholder=move || if new_qtyunit.get() == "pc" { "1" } else { "500" }
-                                    prop:value=move || new_qty.get()
-                                    on:input=move |ev| new_qty.set(event_target_value(&ev))
-                                />
-                                <button class="step-btn" type="button" on:click=move |_| {
-                                    let v = domain::parse_number(&new_qty.get_untracked()).unwrap_or(0.0);
-                                    let nv = (v + 1.0).max(1.0);
-                                    new_qty.set(if (nv - nv.round()).abs() < 1e-9 { format!("{}", nv as i64) } else { fmt_price(nv) });
-                                }>"+"</button>
-                            </div>
-                        </label>
-                        <label class="field">
-                            <span class="lbl">{move || tr(&settings.get().language, "unit").to_string()}</span>
-                            <select
-                                class="unit-select wide"
-                                prop:value=move || new_qtyunit.get()
-                                on:change=move |ev| new_qtyunit.set(event_target_value(&ev))
-                            >
-                                <option value="pc">{move || tr(&settings.get().language, "items_pieces").to_string()}</option>
-                                <option value="g">{move || tr(&settings.get().language, "grams_total").to_string()}</option>
-                                <option value="kg">{move || tr(&settings.get().language, "kg_total").to_string()}</option>
-                                <option value="l">{move || tr(&settings.get().language, "liters_total").to_string()}</option>
-                                <option value="ml">{move || tr(&settings.get().language, "ml_total").to_string()}</option>
-                            </select>
-                        </label>
-                    </div>
-                    <Show when=move || new_qtyunit.get() == "pc">
-                        <div class="hint" style="margin-top:8px;">{move || tr(&settings.get().language, "for_items_hint").to_string()}</div>
-                    </Show>
-
-                    <Show when=move || new_qtyunit.get() == "pc">
-                        <div class="grid2">
-                            <label class="field">
-                                <span class="lbl">{move || tr(&settings.get().language, "weight_per_item").to_string()}</span>
-                                <input
-                                    inputmode="decimal"
-                                    placeholder="500"
-                                    prop:value=move || new_weight.get()
-                                    on:input=move |ev| new_weight.set(event_target_value(&ev))
-                                />
-                            </label>
-                            <label class="field">
-                                <span class="lbl">{move || tr(&settings.get().language, "weight_unit").to_string()}</span>
-                                <select
-                                    class="unit-select wide"
-                                    prop:value=move || new_wunit.get()
-                                    on:change=move |ev| new_wunit.set(event_target_value(&ev))
-                                >
-                                    <option value="g">"g"</option>
-                                    <option value="kg">"kg"</option>
-                                    <option value="oz">"oz"</option>
-                                    <option value="lb">"lb"</option>
-                                </select>
-                            </label>
-                        </div>
+                    <label class="field">
+                        <span class="lbl">{move || tr(&settings.get().language, "amount").to_string()}</span>
+                        <input
+                            inputmode="decimal"
+                            placeholder=move || tr(&settings.get().language, "amount_hint")
+                            prop:value=move || new_amount.get()
+                            on:input=move |ev| new_amount.set(event_target_value(&ev))
+                        />
+                    </label>
+                    <Show when=move || {
+                        let q = amount_quote.get();
+                        q.per_unit.is_some() || q.per_kg.is_some() || q.per_l.is_some()
+                    }>
+                        <div class="quote-hint">{move || {
+                            let sym = symbol_of(&currencies.get(), &new_cur.get());
+                            let q = amount_quote.get();
+                            let mut parts: Vec<String> = Vec::new();
+                            if let Some(u) = q.per_unit { parts.push(format!("{}{} each", sym, fmt_price(u))); }
+                            if let Some(k) = q.per_kg { parts.push(format!("{}{} /kg", sym, fmt_price(k))); }
+                            if let Some(v) = q.per_l { parts.push(format!("{}{} /L", sym, fmt_price(v))); }
+                            parts.join(" · ")
+                        }}</div>
                     </Show>
 
                     <label class="field">
@@ -1411,7 +1383,6 @@ fn StoreView(
                     let badge_sv = StoredValue::new(badge_txt.clone());
                     let paid_sv = StoredValue::new(paid_txt.clone());
                     let name_sv = StoredValue::new(row.1.clone());
-                    let is_sel = move || selected_entries.get().contains(&eid);
                     let is_menu = move || menu_entry.get() == Some(eid);
                     let is_copying = move || copy_entry_id.get() == Some(eid);
 
@@ -1421,11 +1392,6 @@ fn StoreView(
                                 menu_entry.update(|m| *m = if *m == Some(eid) { None } else { Some(eid) });
                                 copy_entry_id.set(None);
                             }>
-                                <button
-                                    class=move || if is_sel() { "row-check checked" } else { "row-check" }
-                                    title="Select"
-                                    on:click=move |ev| { ev.stop_propagation(); toggle_entry(eid); }
-                                >{move || if is_sel() { "✓" } else { "" }}</button>
                                 <div class="e-info">
                                     <div class="e-name">{emoji}" "{move || name_sv.get_value()}</div>
                                 </div>
@@ -1443,6 +1409,14 @@ fn StoreView(
                                         })
                                     }}
                                 </div>
+                                <button
+                                    class="dots-btn row-dots"
+                                    title=move || tr(&settings.get().language, "more_options")
+                                    on:click=move |ev| {
+                                        ev.stop_propagation();
+                                        menu_entry.update(|m| *m = if *m == Some(eid) { None } else { Some(eid) });
+                                        copy_entry_id.set(None);
+                                    }>"⋯"</button>
                             </div>
 
                             <Show when=is_menu>
@@ -1466,25 +1440,37 @@ fn StoreView(
                                             new_cat.set(pcat);
                                             cat_touched.set(true);
                                             new_price.set(e.price.clone());
-                                            new_qty.set(e.quantity.clone());
-                                            new_qtyunit.set(e.qty_unit.clone());
-                                            new_weight.set(e.unit_weight.clone());
-                                            new_wunit.set(e.weight_unit.clone());
+                                            new_amount.set(entry_to_amount_str(&e));
                                             new_cur.set(if e.currency.is_empty() { settings.get_untracked().main_currency } else { e.currency.clone() });
                                             new_promo.set(e.promo);
                                             new_deal.set(e.promo_deal.clone());
-                                            new_date.set(today_iso());
-                                            editing_id.set(None); // save as new entry to keep history
+                                            new_date.set(e.date.clone());
+                                            editing_id.set(Some(eid));
                                             form_open.set(true);
                                             menu_entry.set(None);
-                                        }>{move || tr(&settings.get().language, "new_price").to_string()}</button>
+                                        }>{move || tr(&settings.get().language, "edit_price").to_string()}</button>
+                                        <button class="menu-item" on:click=move |_| {
+                                            let e = entry_sv.get_value();
+                                            menu_entry.set(None);
+                                            nav.set(Nav::Compare(vec![e.product_id]));
+                                        }>{move || tr(&settings.get().language, "compare").to_string()}</button>
                                         <button class="menu-item" on:click=move |_| {
                                             copy_entry_id.update(|c| *c = if *c == Some(eid) { None } else { Some(eid) });
+                                            copy_similar_name.set(String::new());
                                         }>{move || tr(&settings.get().language, "copy_store").to_string()}</button>
+                                        <button class="menu-item danger" on:click=move |_| {
+                                            delete_entry(eid);
+                                        }>{move || tr(&settings.get().language, "delete").to_string()}</button>
                                     </div>
                                     <Show when=is_copying>
                                         <div class="copy-list">
-                                            <div class="hint" style="margin:6px 0;">"Pick a store:"</div>
+                                            <div class="hint" style="margin:6px 0;">{move || tr(&settings.get().language, "select_store")}</div>
+                                            <input
+                                                class="copy-similar"
+                                                placeholder=move || tr(&settings.get().language, "similar_product")
+                                                prop:value=move || copy_similar_name.get()
+                                                on:input=move |ev| copy_similar_name.set(event_target_value(&ev))
+                                            />
                                             {move || {
                                                 let src = entry_sv.get_value();
                                                 stores.get().into_iter().filter(|s| s.id != src.store_id).map(|s| {
@@ -1498,7 +1484,32 @@ fn StoreView(
                                                             ne.id = nid;
                                                             ne.store_id = sid;
                                                             ne.date = today_iso();
+                                                            // Optional: record as a similar product with a different
+                                                            // name/brand at the target store.
+                                                            let sim = copy_similar_name.get_untracked().trim().to_string();
+                                                            if !sim.is_empty() {
+                                                                let target_pid = products.get_untracked().iter()
+                                                                    .find(|p| p.name.trim().eq_ignore_ascii_case(&sim))
+                                                                    .map(|p| p.id)
+                                                                    .unwrap_or_else(|| {
+                                                                        let id = next_id(products.get_untracked().iter().map(|p| p.id));
+                                                                        products.update(|v| {
+                                                                            v.push(Product {
+                                                                                id,
+                                                                                name: sim.clone(),
+                                                                                category: domain::guess_category(&sim).to_string(),
+                                                                                barcode: None,
+                                                                                grade: None,
+                                                                                bad_ingredients: Vec::new(),
+                                                                                good_ingredients: Vec::new(),
+                                                                            })
+                                                                        });
+                                                                        id
+                                                                    });
+                                                                ne.product_id = target_pid;
+                                                            }
                                                             entries.update(|v| v.push(ne));
+                                                            copy_similar_name.set(String::new());
                                                             copy_entry_id.set(None);
                                                             menu_entry.set(None);
                                                         }>{sname}</button>
@@ -1513,17 +1524,6 @@ fn StoreView(
                     }
                 }}
             />
-
-            <Show when=move || !selected_entries.get().is_empty()>
-                <div class="row" style="gap:8px;">
-                    <button class="add-btn compare" style="flex:1; margin-top:8px;" on:click=move |_| { haptic(); compare_selected(()); }>
-                        {move || format!("{} ({})", tr(&settings.get().language, "compare"), selected_entries.get().len())}
-                    </button>
-                    <button class="add-btn danger" style="flex:1; margin-top:8px; background:#1a0a0a; color:#fff; border-color:#844;" on:click=move |_| { haptic(); delete_selected(()); }>
-                        {move || format!("{} ({})", tr(&settings.get().language, "delete"), selected_entries.get().len())}
-                    </button>
-                </div>
-            </Show>
 
         </div>
     }

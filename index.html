@@ -746,10 +746,12 @@
                 video.setAttribute('autoplay', '');
                 video.muted = true;
                 video.style.width = '100%';
+                video.style.height = '280px';
+                video.style.objectFit = 'cover';
                 // Fixed preview frame: without a set height the element starts
                 // at the 300x150 default and jumps to the stream's intrinsic
                 // size once frames arrive (looks like a zoom/grow animation).
-                video.style.height = '280px';
+                // The explicit height above prevents this jump animation.
                 video.style.objectFit = 'cover';
                 video.style.borderRadius = '12px';
                 video.style.background = '#000';
